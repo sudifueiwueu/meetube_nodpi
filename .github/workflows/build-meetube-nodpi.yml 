@@ -1,0 +1,163 @@
+name: Build MeeTube + NoDPI
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout MeeTube
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Clone NoDpiTube
+        uses: actions/checkout@v4
+        with:
+          repository: commensal/NoDpiTube
+          path: NoDpiTube
+
+      - name: Inject NoDPI code into MeeTube
+        run: |
+          python3 << 'PYTHON_EOF'
+          import os, shutil
+          
+          # Копируем файлы NoDPI в модуль mobile
+          nodpi_src = "NoDpiTube/src/nodpi"
+          mobile_dest = "mobile/src/main/java/com/nodpi"
+          os.makedirs(mobile_dest, exist_ok=True)
+          
+          for f in os.listdir(nodpi_src):
+              if f.endswith('.kt'):
+                  shutil.copy2(os.path.join(nodpi_src, f), os.path.join(mobile_dest, f))
+                  print(f"✅ Copied: {f}")
+          
+          # Модифицируем AndroidManifest.xml мобильного модуля
+          manifest_path = "mobile/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, 'r', encoding='utf-8') as file:
+                  content = file.read()
+              
+              # Добавляем разрешения
+              perms = '\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />'
+              content = content.replace('<manifest', '<manifest' + perms, 1)
+              
+              # Добавляем сервис
+              service = '''
+                  <service
+                      android:name="com.nodpi.ProxyService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+              '''
+              content = content.replace('</application>', service + '\n    </application>')
+              
+              with open(manifest_path, 'w', encoding='utf-8') as file:
+                  file.write(content)
+              print("✅ AndroidManifest.xml updated")
+          
+          # Создаем ProxyService
+          proxy_service = '''package com.nodpi
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.core.app.NotificationCompat
+
+          class ProxyService : Service() {
+              private var proxyServer: ProxyServer? = null
+              
+              override fun onCreate() {
+                  super.onCreate()
+                  createNotificationChannel()
+                  startForeground(1, createNotification())
+                  
+                  try {
+                      proxyServer = ProxyServer()
+                      proxyServer?.start()
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+              }
+              
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+              override fun onDestroy() { super.onDestroy(); proxyServer?.stop() }
+              override fun onBind(intent: Intent?): IBinder? = null
+              
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel("NoDPIProxy", "NoDPI Proxy", NotificationManager.IMPORTANCE_LOW)
+                      getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+                  }
+              }
+              
+              private fun createNotification(): Notification {
+                  return NotificationCompat.Builder(this, "NoDPIProxy")
+                      .setContentTitle("NoDPI Proxy").setContentText("DPI bypass active")
+                      .setSmallIcon(android.R.drawable.ic_menu_share).build()
+              }
+          }
+          '''
+          
+          with open(os.path.join(mobile_dest, "ProxyService.kt"), 'w', encoding='utf-8') as f:
+              f.write(proxy_service)
+          print("✅ ProxyService.kt created")
+          PYTHON_EOF
+
+      - name: Disable sabr-media3 module (fixes protobuf issues)
+        run: |
+          # Отключаем проблемный модуль sabr-media3
+          if [ -f "settings.gradle" ]; then
+              sed -i 's/include.*sabr-media3.*/\/\/ &/' settings.gradle
+              echo "✅ Disabled sabr-media3 in settings.gradle"
+          fi
+          
+          if [ -f "mobile/build.gradle" ]; then
+              sed -i 's/.*sabr-media3.*//' mobile/build.gradle
+              echo "✅ Removed sabr-media3 dependency from mobile/build.gradle"
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Build MeeTube APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :mobile:assembleStmobileDebug --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Find and upload APK
+        if: success()
+        run: |
+          echo "=== Searching for APK ==="
+          find . -name "*.apk" -type f
+          APK_PATH=$(find . -name "*.apk" -type f | grep -i "mobile" | head -1)
+          if [ -z "$APK_PATH" ]; then
+              APK_PATH=$(find . -name "*.apk" -type f | head -1)
+          fi
+          echo "Found APK: $APK_PATH"
+          mkdir -p output
+          cp "$APK_PATH" output/MeeTube-NoDPI.apk
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeeTube-NoDPI-APK
+          path: output/MeeTube-NoDPI.apk
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
